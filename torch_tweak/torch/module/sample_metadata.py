@@ -15,6 +15,7 @@ from tabulate import tabulate
 from torch_tweak.global_context import BATCH_SIZE_KEY, global_context
 from torch_tweak.torch.config import config
 from torch_tweak.torch.module.locator import Locator
+from torch_tweak.torch.module.output_capturing import OutputCapture
 from torch_tweak.torch.module.tensor_spec import InfoLevel, TensorSpec
 
 # Non-tensor data is stored verbatim in a checkpoint, so it is limited to primitives
@@ -72,6 +73,9 @@ class SampleMetadata:
         - Strict mode (`strict=True`): All data types are tracked, including primitives.
 
     Equality Rules:
+        A parent model's request for intermediate outputs selects a separate graph even in non-strict mode.
+        Only the request is part of the key, not the replay layout learned during recording.
+
         For non-tensor data, metadata equality is strict - two samples are equal only if all parts
         are equal:
             sample(1) == sample(1)
@@ -166,6 +170,7 @@ class SampleMetadata:
         other_data: tuple[tuple[Locator, str, Any]],
         strict: bool = False,
         llm_phase: Literal["prefill", "decode"] | None = None,
+        capture: OutputCapture | None = None,
     ) -> None:
         """Create SampleMetadata from provided tensor data and other data.
 
@@ -175,6 +180,7 @@ class SampleMetadata:
         self._other_data = other_data
         self._strict = strict
         self._llm_phase = llm_phase
+        self.capture = capture
 
     def __str__(self) -> str:
         """Convert sample metadata to string."""
@@ -186,7 +192,7 @@ class SampleMetadata:
 
     def __eq__(self, __value: object) -> bool:
         """Equality operator."""
-        if not isinstance(__value, type(self)):
+        if not isinstance(__value, type(self)) or self.capture != __value.capture:
             return False
 
         if self._llm_phase is None:
@@ -198,10 +204,10 @@ class SampleMetadata:
     def __hash__(self) -> int:
         """Compute hash of sample metadata."""
         if self._llm_phase is None:
-            return hash(self._tensor_data) ^ hash(self._other_data)
+            return hash((self._tensor_data, self._other_data, self.capture))
         else:
             # LLM integration: hash only LLM phase
-            return hash(self._llm_phase)
+            return hash((self._llm_phase, self.capture))
 
     def detected_dynamic_axis(self) -> bool:
         """Check if dynamic axes are detected in the metadata."""
@@ -343,7 +349,8 @@ class SampleMetadata:
             )
             for entry in data["other_data"]
         )
-        return SampleMetadata(tensor_data, other_data, data["strict"], data["llm_phase"])
+        capture = OutputCapture.from_dict(data["capture"]) if data["capture"] is not None else None
+        return SampleMetadata(tensor_data, other_data, data["strict"], data["llm_phase"], capture)
 
     def to_dict(self) -> dict:
         """Convert sample metadata to a serializable dictionary.
@@ -369,6 +376,7 @@ class SampleMetadata:
             ],
             "strict": self._strict,
             "llm_phase": self._llm_phase,
+            "capture": self.capture.to_dict() if self.capture else None,
         }
 
     def describe(self, info_level: InfoLevel = InfoLevel.FULL) -> str:
@@ -380,7 +388,7 @@ class SampleMetadata:
             elif info_level == InfoLevel.MEDIUM:
                 tensor_header = ["Locator", "Name", "Shape"]
                 tensors.append((str(locator), ts.name, ts.shape))
-            elif info_level == InfoLevel.FULL:
+            else:
                 tensor_header = ["Locator", "Name", "Shape", "Min Shape", "Max Shape", "Dtype"]
                 tensors.append((str(locator), ts.name, ts.shape, ts.min_shape, ts.max_shape, ts.dtype))
 
@@ -402,6 +410,8 @@ class SampleMetadata:
             if others:
                 result += "Other:\n" + tabulate(others, headers=other_header, tablefmt=tbl_fmt) + "\n"
 
+        if self.capture:
+            result += f" Collected outputs: {self.capture.lengths}, hidden state layers: {self.capture.layers}"
         return result
 
     def make_batch(self, args: Any, kwargs: dict[str, Any], batch_size: int) -> tuple[Any, dict[str, Any]]:

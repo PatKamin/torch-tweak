@@ -17,7 +17,7 @@ import torch
 from torch_tweak.torch.config import TorchTweakConfig
 from torch_tweak.torch.config import config as global_config
 from torch_tweak.torch.module.graph_spec import GraphSpec
-from torch_tweak.torch.module.output_capturing import call_and_check_collected_outputs
+from torch_tweak.torch.module.output_capturing import UnsupportedCapture, active_capture, record_capture
 from torch_tweak.torch.module.sample_metadata import SampleMetadata
 from torch_tweak.torch.utils.path_utils import sanitize_filename
 from torch_tweak.utils.permissions import secure_file
@@ -64,7 +64,7 @@ class RecordingModule:
         self._samples_dir = Path(self._temp_dir.name)
         self._graph_specs: OrderedDict[SampleMetadata, GraphSpec] = OrderedDict()
         self._graphs_counter = itertools.count()
-        self.adds_to_collected_outputs = False
+        self.capture_error: str | None = None
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Record a sample and run the module.
@@ -75,10 +75,18 @@ class RecordingModule:
         logger.debug("Calling recording %s module.", self._name)
         inputs_metadata = SampleMetadata.from_inputs(args, kwargs, strict=self._config.strict_mode)
         original_args, original_kwargs = self._copy_inputs(args, kwargs)
-        # `TunableModule` removes the hooks of the module itself for this call, so only its submodules add here.
-        outputs, adds = call_and_check_collected_outputs(lambda: self._forward_call(*args, **kwargs))
-        self.adds_to_collected_outputs |= adds
-        outputs_metadata = SampleMetadata.from_outputs(outputs, strict=self._config.strict_mode)
+        try:
+            capture = active_capture()
+        except UnsupportedCapture as error:
+            self.capture_error = str(error)
+            return self._forward_call(*args, **kwargs)
+        outputs = self._forward_call(*args, **kwargs)
+        try:
+            inputs_metadata.capture, graph_output = record_capture(capture, args, kwargs, outputs)
+        except UnsupportedCapture as error:
+            self.capture_error = str(error)
+            return outputs
+        outputs_metadata = SampleMetadata.from_outputs(graph_output, strict=self._config.strict_mode)
 
         self.record_sample((original_args, original_kwargs), inputs_metadata, outputs_metadata)
 
@@ -93,7 +101,11 @@ class RecordingModule:
         """Record a sample from the module."""
         if inputs_metadata in self._graph_specs:
             # graphs share same hash but can have different min, max seen shapes
-            self._graph_specs[inputs_metadata].update_shapes_seen(inputs_metadata, outputs_metadata)
+            graph = self._graph_specs[inputs_metadata]
+            if inputs_metadata.capture and inputs_metadata.capture.layout != graph.input_spec.capture.layout:
+                self.capture_error = "The same graph collected different outputs across recorded calls."
+                return
+            graph.update_shapes_seen(inputs_metadata, outputs_metadata)
         else:
             # create a new graph spec for the sample metadata
             graph_name = f"{next(self._graphs_counter)}"

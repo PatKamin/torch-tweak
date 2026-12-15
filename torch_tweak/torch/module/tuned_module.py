@@ -12,6 +12,7 @@ import torch
 from torch_tweak.torch.backend.backend import Backend
 from torch_tweak.torch.config import TorchTweakConfig
 from torch_tweak.torch.config import config as global_config
+from torch_tweak.torch.module.output_capturing import active_capture, module_for_capture
 from torch_tweak.torch.module.recording_module import Sample
 from torch_tweak.torch.module.sample_metadata import SampleMetadata
 
@@ -28,6 +29,7 @@ class TunedModule:
     ERROR_NO_BACKENDS = "No backends provided"
     ERROR_UNKNOWN_BACKEND = "Unknown backend type: {}"
     ERROR_NO_BACKEND_FOUND = "No backend found for a graph with pytree metadata: {}"
+    ERROR_CAPTURE = "No backend recorded for this transformers output request. Record it and tune again."
 
     def __init__(
         self,
@@ -46,6 +48,8 @@ class TunedModule:
             config: Configuration for the module, if not provided, global config is used.
         """
         self._backends = backends
+        self._captures = {spec: spec.capture for spec in backends if spec.capture}
+        self._pending_deploy: dict[SampleMetadata, torch.device] = {}
         self._check_graph = check_graph
         if len(self._backends) == 0:
             raise ValueError(self.ERROR_NO_BACKENDS)
@@ -53,7 +57,7 @@ class TunedModule:
         if check_graph or len(self._backends) > 1:
             self._backend_func = self.safe_call_backend
         else:
-            self._unique_backend = list(self._backends.values())[0]
+            self._unique_spec = next(iter(backends))
             self._backend_func = self.call_unique_backend
 
         self._config = config if config is not None else global_config
@@ -71,7 +75,8 @@ class TunedModule:
         Returns:
             The device the module is using.
         """
-        return list(self._backends.values())[0].device
+        spec = next(iter(self._backends))
+        return self._pending_deploy.get(spec, self._backends[spec].device)
 
     @property
     def backends(self):
@@ -80,18 +85,32 @@ class TunedModule:
 
     def call_unique_backend(self, sample: Sample):
         """Calls the only backend without checking metadata."""
-        args, kwargs = sample
-        return self._unique_backend.infer(*args, **kwargs)
+        if active_capture() != self._unique_spec.capture:
+            raise RuntimeError(self.ERROR_CAPTURE)
+        return self._infer(self._unique_spec, sample)
 
     def safe_call_backend(self, sample: Sample):
         """Calls the backend according to the metadata of the sample."""
         args, kwargs = sample
         sample_metadata = SampleMetadata.from_inputs(args, kwargs, strict=self._config.strict_mode)
+        sample_metadata.capture = active_capture()
         if sample_metadata not in self._backends:
+            if not any(spec.capture == sample_metadata.capture for spec in self._backends):
+                raise RuntimeError(self.ERROR_CAPTURE)
             raise RuntimeError(self.ERROR_NO_BACKEND_FOUND.format(sample_metadata))
+        return self._infer(sample_metadata, sample)
 
-        backend = self._backends[sample_metadata]
-        return backend.infer(*args, **kwargs)
+    def _infer(self, spec: SampleMetadata, sample: Sample) -> Any:
+        args, kwargs = sample
+        backend = self._backends[spec]
+        if not spec.capture:
+            return backend.infer(*args, **kwargs)
+        if spec in self._pending_deploy:
+            backend.deploy(device=self._pending_deploy[spec])
+            del self._pending_deploy[spec]
+        result = backend.infer(*args, **kwargs)
+        capture = self._captures[spec]
+        return capture.replay(args, kwargs, result) if capture.layout else result
 
     def activate(self):
         """Activates the module backends."""
@@ -105,8 +124,13 @@ class TunedModule:
 
     def deploy(self, device: torch.device | None):
         """Deploys the module backends."""
-        for backend in self._backends.values():
-            backend.deploy(device=device)
+        for spec, backend in self._backends.items():
+            # Backends that recompile the original module need its hooks. Transformers installs
+            # them lazily on the first request to the parent, after the checkpoint has loaded.
+            if spec.capture and spec.capture.layout and backend.requires_original_module:
+                self._pending_deploy[spec] = device or backend.device
+            else:
+                backend.deploy(device=device)
 
     @staticmethod
     def from_dict(module: torch.nn.Module, state_dict: dict):
@@ -123,8 +147,8 @@ class TunedModule:
                 raise ValueError(TunedModule.ERROR_UNKNOWN_BACKEND.format(backend_data[TunedModule.TYPE_KEY]))
 
             backend_class = backend_classes[backend_data[TunedModule.TYPE_KEY]]
-            backend = backend_class.from_dict(module, backend_data)
-            backends[SampleMetadata.from_dict(sample_metadata_data)] = backend
+            metadata = SampleMetadata.from_dict(sample_metadata_data)
+            backends[metadata] = backend_class.from_dict(module_for_capture(module, metadata.capture), backend_data)
 
         if not any(backend.requires_original_module for backend in backends.values()):
             module.to(global_config.device_after_tuning)

@@ -122,7 +122,7 @@ def test_to_dict_stays_structured(simple_sample):
     args, kwargs = simple_sample
     data = SampleMetadata.from_inputs(args, kwargs, strict=True).to_dict()
 
-    assert sorted(data) == ["llm_phase", "other_data", "strict", "tensor_data"]
+    assert sorted(data) == ["capture", "llm_phase", "other_data", "strict", "tensor_data"]
     assert data["tensor_data"] and data["other_data"]
 
     for entry in data["tensor_data"]:

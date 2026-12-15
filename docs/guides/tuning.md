@@ -219,6 +219,19 @@ See backend-specific documentation:
 - [Torch-Inductor Backend](backends/torch_inductor_backend.md)
 - [TorchAO Backend](backends/torchao_backend.md)
 
+## Transformers intermediate outputs
+
+When a parent model requests `hidden_states` or `attentions` through Transformers hooks,
+Torch Tweak exports the intermediate tensors alongside the module result. It restores
+the requested entries in the parent's lists after inference. This works independently
+of `config.enable_hf_integrations` and `config.strict_mode`. It does not replay arbitrary Python hooks.
+
+Record each request you will use, including calls without intermediate outputs and
+different layer selections. An offline module rejects an unrecorded request rather than
+returning incomplete results. `OnlineTunedModule` tunes each request on first use.
+If no backend can reproduce the outputs, `tweak()` leaves the module in PyTorch and
+`OnlineTunedModule` runs just that variant in PyTorch.
+
 ## Tuning on the First Call
 
 `OnlineTunedModule` serves a module that a framework owns and keeps calling, such as the diffusion model in ComfyUI.
@@ -250,7 +263,8 @@ Call `reset()` after the owner changes the weights in any way: moves them, repla
 Each instance tunes in a private directory under `<cache dir>/<name>/`, which `reset()` and the end of the process remove.
 The selected backend is then published once to `<cache dir>/<name>/<model key>/<digest>/` and never changes there.
 The model key covers every weight value, `repr(module)`, and the library and hardware versions.
-The digest covers the shapes, the device type, the strategy description and the descriptions of its candidate backends.
+The digest covers the shapes, any Transformers output request and layout, the device type,
+the strategy description and the descriptions of its candidate backends.
 A later process with the same model key and digest builds that backend without tuning.
 OpenVINO compiles the IR published there instead of converting the module again, unless a decomposition from `register_decomposition` changed that IR.
 

@@ -18,6 +18,7 @@ from torch_tweak.torch.backend.backend import Backend
 from torch_tweak.torch.config import config as global_config
 from torch_tweak.torch.config import torch_tweak_cache_dir
 from torch_tweak.torch.module.graph_spec import GraphSpec
+from torch_tweak.torch.module.output_capturing import module_for_capture
 from torch_tweak.torch.module.passthrough_module import PassthroughModule
 from torch_tweak.torch.module.recording_module import RecordingModule
 from torch_tweak.torch.module.sample_metadata import SampleMetadata
@@ -299,15 +300,11 @@ class TunableModule(wrapt.CallableObjectProxy):
         Note:
             if module has already defined strategy/strategies those will take precedence over the provided one.
         """
-        if self._self_state == ModuleState.TUNED:
-            raise ValueError(f"TunableModule: '{self._self_name}' has already been tuned. Reset it to do it again.")
-        elif self._self_state == ModuleState.INIT or self._self_state == ModuleState.PASSTHROUGH:
-            raise ValueError(f"TunableModule: '{self._self_name}' has not recorded any samples. Cannot tune it.")
-
         device = device or self._self_device or torch.device("cpu")
 
-        recording = cast(RecordingModule, self._self_wrapper)
-        self._check_recording_collects_no_outputs(recording, dry_run)
+        recording = self._recording_for_tuning(dry_run=dry_run)
+        if recording is None:
+            return
         backends: OrderedDict[SampleMetadata, Backend] = OrderedDict()
         strategies = self._get_strategies_for_graph_specs(strategy, recording.graph_specs, device)
 
@@ -315,8 +312,9 @@ class TunableModule(wrapt.CallableObjectProxy):
             cache_dir = self._create_graph_cache_dir(graph_spec)
 
             data = recording.samples_for_graph_spec(graph_spec)
+            module = module_for_capture(self.__wrapped__, graph_spec.input_spec.capture)
             if dry_run:
-                strategy.tune_dry_run(self.__wrapped__, self._self_name, graph_spec, data, device, cache_dir)
+                strategy.tune_dry_run(module, self._self_name, graph_spec, data, device, cache_dir)
             else:
                 # Tuning this graph can move the weights an earlier backend was built on.
                 # `OpenVINOBackend` and `TorchAOBackend` offload the module to CPU unless `offload_module=False`.
@@ -328,7 +326,7 @@ class TunableModule(wrapt.CallableObjectProxy):
                 try:
                     self._restore_original_forward()
                     backends[graph_spec.input_spec] = strategy.tune(
-                        self.__wrapped__, self._self_name, graph_spec, data, device, cache_dir
+                        module, self._self_name, graph_spec, data, device, cache_dir
                     )
                 finally:
                     self._proxy_forward()
@@ -350,18 +348,19 @@ class TunableModule(wrapt.CallableObjectProxy):
             finally:
                 recording.cleanup()
 
-    def _check_recording_collects_no_outputs(self, recording: RecordingModule, dry_run: bool) -> None:
-        """Raises, or warns in a dry run, when submodules added to the outputs transformers collects."""
-        if not recording.adds_to_collected_outputs:
-            return
-        message = (
-            f"TunableModule: '{self._self_name}' cannot be tuned. Hooks of its submodules add to the "
-            "`hidden_states` or `attentions` that transformers collects for the caller, and a tuned backend "
-            "does not run them."
-        )
+    def _recording_for_tuning(self, *, dry_run: bool) -> RecordingModule | None:
+        if self._self_state == ModuleState.TUNED:
+            raise ValueError(f"TunableModule: '{self._self_name}' has already been tuned. Reset it to do it again.")
+        if self._self_state != ModuleState.RECORDING:
+            raise ValueError(f"TunableModule: '{self._self_name}' has not recorded any samples. Cannot tune it.")
+        recording = cast(RecordingModule, self._self_wrapper)
+        if not recording.capture_error:
+            return recording
+        message = f"TunableModule: '{self._self_name}' cannot be tuned. {recording.capture_error}"
         if not dry_run:
             raise ValueError(message)
         logger.warning(message)
+        return None
 
     def _create_graph_cache_dir(self, graph_spec: GraphSpec) -> Path:
         """Create a cache directory for the graph."""

@@ -28,7 +28,13 @@ from torch_tweak.torch.backend.openvino import OpenVINOBackend, OpenVINOBackendC
 from torch_tweak.torch.checkpoint.checkpoint_header import tuning_environment
 from torch_tweak.torch.config import torch_tweak_cache_dir
 from torch_tweak.torch.module.graph_spec import GraphSpec
-from torch_tweak.torch.module.output_capturing import call_and_check_collected_outputs
+from torch_tweak.torch.module.output_capturing import (
+    OutputCapture,
+    UnsupportedCapture,
+    active_capture,
+    module_for_capture,
+    record_capture,
+)
 from torch_tweak.torch.module.sample_metadata import CHECKPOINTABLE_VALUE_TYPES, SampleMetadata
 from torch_tweak.torch.module.tunable_module import sanitize_model_name
 from torch_tweak.torch.tune_strategy import HighestThroughputStrategy, NoCorrectBackendError
@@ -138,7 +144,8 @@ def _shapes_key(metadata: SampleMetadata) -> Hashable:
     is passed by name, so the key does not rely on it.
     """
     tensors = tuple((locator, spec.name, tuple(spec.shape), spec.dtype) for locator, spec in metadata.tensor_data)
-    return metadata.llm_phase, tensors, metadata.other_data
+    key = metadata.llm_phase, tensors, metadata.other_data
+    return (*key, metadata.capture) if metadata.capture else key
 
 
 class OnlineTunedModule:
@@ -178,7 +185,8 @@ class OnlineTunedModule:
     When no backend of `strategy` runs a shape, or its backend fails to activate again, the call still returns
     the module output. The error is logged, and later calls with that shape run `module` without a backend.
     So do calls whose inputs cannot be copied, and calls with a non-tensor input that cannot be hashed.
-    So do calls with a shape whose first call added to the `hidden_states` or `attentions` that transformers collects.
+    Each transformers output request tunes separately. A failed export of intermediate outputs does not
+    disable the backend for calls without them.
     Any other error from tuning reaches the caller, and the next call with that shape tunes again.
 
     Not thread safe: call it from one thread at a time.
@@ -216,6 +224,7 @@ class OnlineTunedModule:
             )
         self._strategy = strategy or borrowed_module_strategy(self._device)
         self._backends: dict[Hashable, Backend] = {}
+        self._captures: dict[Hashable, OutputCapture] = {}
         self._active: Backend | None = None
         self._failed: set[Hashable] = set()
         self._warned_unkeyed: set[tuple[type, str]] = set()
@@ -249,6 +258,7 @@ class OnlineTunedModule:
         finally:
             self._active = None
             self._backends.clear()
+            self._captures.clear()
             self._failed.clear()
             self._model_key = None
         self._private_dir = None
@@ -260,9 +270,10 @@ class OnlineTunedModule:
     def _call(self, args: tuple, kwargs: dict) -> Any:
         try:
             inputs = SampleMetadata.from_inputs(args, kwargs, strict=True)
+            inputs.capture = active_capture()
             key = _shapes_key(inputs)
             backend = self._backends.get(key)
-        except TypeError as error:
+        except (TypeError, UnsupportedCapture) as error:
             error_kind = (type(error), str(error))
             if error_kind not in self._warned_unkeyed:
                 logger.warning(
@@ -279,10 +290,13 @@ class OnlineTunedModule:
                     backend.activate()
                 except Exception:
                     del self._backends[key]
+                    self._captures.pop(key, None)
                     self._mark_failed(key, "Activating the backend")
                     return self._module(*args, **kwargs)
                 self._active = backend
-            return backend.infer(*args, **kwargs)
+            result = backend.infer(*args, **kwargs)
+            capture = self._captures.get(key) if inputs.capture else None
+            return capture.replay(args, kwargs, result) if capture else result
         if key in self._failed:
             return self._module(*args, **kwargs)
         return self._run_and_tune(key, inputs, args, kwargs)
@@ -294,27 +308,27 @@ class OnlineTunedModule:
         except Exception:
             self._mark_failed(key, "Copying the inputs")
             return self._module(*args, **kwargs)
-        output, adds_to_collected_outputs = call_and_check_collected_outputs(lambda: self._module(*args, **kwargs))
-        if adds_to_collected_outputs:
-            logger.warning(
-                "%s adds to the `hidden_states` or `attentions` that transformers collects for the caller, and a "
-                "backend does not run the hooks that do it. This shape runs the module without a backend.",
-                self._name,
-            )
-            self._failed.add(key)
+        output = self._module(*args, **kwargs)
+        try:
+            inputs.capture, graph_output = record_capture(inputs.capture, args, kwargs, output)
+        except UnsupportedCapture:
+            self._mark_failed(key, "Recording collected outputs")
             return output
         self._deactivate_active()
         graph_spec = GraphSpec(
             name=str(next(self._graph_names)),
             input_spec=inputs,
-            output_spec=SampleMetadata.from_outputs(output, strict=True),
+            output_spec=SampleMetadata.from_outputs(graph_output, strict=True),
         )
+        module = module_for_capture(self._module, inputs.capture)
         try:
-            backend = self._restore_or_tune(key, graph_spec, sample)
-        except NoCorrectBackendError:
+            backend = self._restore_or_tune(module, graph_spec, sample)
+        except (NoCorrectBackendError, UnsupportedCapture):
             self._mark_failed(key, "Every backend")
         else:
             self._active = self._backends[key] = backend
+            if inputs.capture and inputs.capture.layout:
+                self._captures[key] = inputs.capture
         return output
 
     def _mark_failed(self, key: Hashable, step: str) -> None:
@@ -341,17 +355,17 @@ class OnlineTunedModule:
         self._remove_private_dir = weakref.finalize(self, _remove_private_dir, private_dir, lock)
         self._private_dir = private_dir
 
-    def _restore_or_tune(self, key: Hashable, graph_spec: GraphSpec, sample: tuple[tuple, dict]) -> Backend:
+    def _restore_or_tune(self, module: nn.Module, graph_spec: GraphSpec, sample: tuple[tuple, dict]) -> Backend:
         if self._private_dir is None:
             self._create_private_dir()
         graph_dir = self._private_dir / graph_spec.name
         secure_mkdir(graph_dir)
-        published = self._published_dir(key)
+        published = self._published_dir(graph_spec.input_spec)
         if published is not None:
-            backend = self._restore(published, graph_spec, sample, graph_dir)
+            backend = self._restore(module, published, graph_spec, sample, graph_dir)
             if backend is not None:
                 return backend
-        backend = self._strategy.tune(self._module, self._name, graph_spec, [sample], self._device, graph_dir)
+        backend = self._strategy.tune(module, self._name, graph_spec, [sample], self._device, graph_dir)
         self._raise_if_moved(backend)
         if published is not None:
             try:
@@ -360,15 +374,14 @@ class OnlineTunedModule:
                 logger.warning("Publishing %s to %s failed", backend.describe(), published, exc_info=True)
         return backend
 
-    def _published_dir(self, key: Hashable) -> Path | None:
+    def _published_dir(self, inputs: SampleMetadata) -> Path | None:
         """The directory shared by every process for this model, shapes, device type, strategy and candidate backends.
 
         None when `key` has no stable name: a non-tensor value other than a primitive has no `repr` that names it
         across processes.
         None also when the weights cannot be fingerprinted, such as a sparse buffer, until `reset`.
         """
-        _, _, other_data = key
-        if any(type(value) not in CHECKPOINTABLE_VALUE_TYPES for _, _, value in other_data):
+        if any(type(value) not in CHECKPOINTABLE_VALUE_TYPES for _, _, value in inputs.other_data):
             return None
         if self._model_key is None:
             try:
@@ -380,12 +393,13 @@ class OnlineTunedModule:
             return None
         # A strategy with the default backends does not describe them.
         candidates = [backend.describe() for backend in self._strategy.candidate_backends(self._device)]
-        name = repr((self._device.type, self._strategy.describe(), candidates, key))
+        # Unlike the lookup before the first forward, the disk key includes the recorded output layout.
+        name = repr((self._device.type, self._strategy.describe(), candidates, _shapes_key(inputs)))
         digest = hashlib.sha256(name.encode()).hexdigest()[:16]
         return torch_tweak_cache_dir() / self._name / self._model_key / digest
 
     def _restore(
-        self, published: Path, graph_spec: GraphSpec, sample: tuple[tuple, dict], graph_dir: Path
+        self, module: nn.Module, published: Path, graph_spec: GraphSpec, sample: tuple[tuple, dict], graph_dir: Path
     ) -> Backend | None:
         selected = published / SELECTED_BACKEND_FILE
         if not selected.exists():
@@ -400,7 +414,7 @@ class OnlineTunedModule:
         backend_dir = graph_dir / backend_key
         try:
             shutil.copytree(published / backend_key, backend_dir, copy_function=_link_or_copy)
-            backend.build(self._module, graph_spec, [sample], self._device, backend_dir)
+            backend.build(module, graph_spec, [sample], self._device, backend_dir)
         except Exception as error:
             logger.warning("Restoring %s from %s failed, tuning again", backend.describe(), published, exc_info=True)
             shutil.rmtree(backend_dir, ignore_errors=True)

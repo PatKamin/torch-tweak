@@ -32,7 +32,7 @@ def get_tuned_module(check_graph=True, strict_mode=False):
 
 
 def test_unique_backend():
-    metadata = Mock(spec=SampleMetadata)
+    metadata = SampleMetadata.from_inputs((1,), {}, strict=True)
     backend = Mock(spec=Backend)
     backends = OrderedDict({metadata: backend})
     module = TunedModule(backends=backends, check_graph=False)
