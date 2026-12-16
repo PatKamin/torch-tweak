@@ -146,3 +146,23 @@ def test_recording_raises_error_if_model_is_not_in_inference_mode():
     requires_grad_input = torch.tensor(1.0, requires_grad=True) + 1  # +1 fills grad buffer
     with pytest.raises(RuntimeError, match=r"Cannot copy model inputs\. Model is not in inference mode\."):
         rec_module(requires_grad_input)
+
+
+class _CastsItsWeightThenFails(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(2, 2)
+
+    def forward(self, x):
+        self.linear.to(torch.float64)
+        raise RuntimeError("fails after the cast")
+
+
+def test_failed_call_records_no_dtype():
+    module = _CastsItsWeightThenFails()
+    rec_module = RecordingModule(module, "test-module", TorchTweakConfig())
+
+    with pytest.raises(RuntimeError, match="fails after the cast"):
+        rec_module(torch.ones(1, 2))
+
+    assert rec_module.dtype_changes() == []

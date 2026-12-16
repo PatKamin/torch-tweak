@@ -351,7 +351,7 @@ class TunableModule(wrapt.CallableObjectProxy):
                 recording.cleanup()
 
     def _check_dtypes_match_the_recording(self, recording: RecordingModule, dry_run: bool) -> None:
-        """Raises, or warns in a dry run, when a parameter or buffer changed dtype since the recorded calls."""
+        """Warns, and raises unless in a dry run, when a parameter or buffer changed dtype since the recorded calls."""
         if not (dtype_changes := recording.dtype_changes()):
             return
         message = (
@@ -360,9 +360,10 @@ class TunableModule(wrapt.CallableObjectProxy):
             f"{dtype_changes[0]}. A diffusers pipeline that upcasts the VAE to float32 only for decoding does "
             "this. Keep the module in one dtype across calls to tune it."
         )
+        # `tune` and `tweak` catch the error and log only that the module failed, so the reason is logged here.
+        logger.warning(message)
         if not dry_run:
             raise ValueError(message)
-        logger.warning(message)
 
     def _create_graph_cache_dir(self, graph_spec: GraphSpec) -> Path:
         """Create a cache directory for the graph."""
